@@ -144,6 +144,13 @@ static inline void pic_intack(PicState *s, int irq)
 	s->irr &= ~(1 << irq);
 }
 
+/* whether a deliverable IRQ is currently pending on the master PIC
+   (a pending slave IRQ shows up as the cascade line irq2) */
+int i8259_has_irq(PicState2 *s)
+{
+	return pic_get_irq(&s->pics[0]) >= 0;
+}
+
 int i8259_read_irq(PicState2 *s)
 {
 	int irq, irq2, intno;

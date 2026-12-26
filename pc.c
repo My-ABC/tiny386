@@ -617,6 +617,12 @@ static int read_irq(void *o)
 	return i8259_read_irq(s);
 }
 
+static int has_irq(void *o)
+{
+	PicState2 *s = o;
+	return i8259_has_irq(s);
+}
+
 static void set_irq(void *o, int irq, int level)
 {
 	PicState2 *s = o;
@@ -785,6 +791,7 @@ PC *pc_new(SimpleFBDrawFunc *redraw, void *redraw_data,
 	pc->pic = i8259_init(raise_irq(pc->cpu), raise_irq_param(pc->cpu));
 	cb->pic = pc->pic;
 	cb->pic_read_irq = read_irq;
+	cb->pic_has_irq = has_irq;
 
 	pc->pit = i8254_init(0, pc->pic, set_irq);
 	pc->serial = u8250_init(4, pc->pic, set_irq);

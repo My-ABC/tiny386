@@ -26,6 +26,7 @@ typedef struct CPUI386 CPUI386;
 typedef struct {
 	void *pic;
 	int (*pic_read_irq)(void *);
+	int (*pic_has_irq)(void *);
 
 	void *io;
 	u8 (*io_read8)(void *, int);

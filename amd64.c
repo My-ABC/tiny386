@@ -4341,10 +4341,12 @@ void cpuamd64_step(CPUAMD64 *cpu, int stepcount)
 	if ((cpu->flags & IF) && cpu->intr) {
 		cpu->intr = false;
 		cpu->halt = false;
-		int no = cpu->cb.pic_read_irq(cpu->cb.pic);
+		if (!cpu->cb.pic_has_irq || cpu->cb.pic_has_irq(cpu->cb.pic)) {
+			int no = cpu->cb.pic_read_irq(cpu->cb.pic);
 
-		cpu->ip = cpu->next_ip;
-		TRY1(call_isr(cpu, no, false, 1));
+			cpu->ip = cpu->next_ip;
+			TRY1(call_isr(cpu, no, false, 1));
+		}
 	}
 
 	if (cpu->halt) {

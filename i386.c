@@ -62,7 +62,7 @@ struct CPUI386 {
 		uword limit;
 	} idt, gdt;
 
-	uword cr0, cr2, cr3;
+	uword cr0, cr2, cr3, cr4;
 
 	uword dr[8];
 
@@ -572,6 +572,70 @@ static int pte_lookup[2][4][2][2] = { //[wp != 0][(pte >> 1) & 3][cpl == 3][rwm 
 	}
 };
 
+/* PAE (CR4.PAE=1) page walk: CR3 -> PDPT (4 x 8B) -> PD (512 x 8B)
+ * -> PT (512 x 8B), with 1 GiB / 2 MiB large pages via the PS bit.
+ * Entry phys addresses are 64-bit but this machine's RAM is < 4 GiB,
+ * so the low 32 bits of each masked entry suffice. */
+static bool IRAM_ATTR tlb_refill_pae(CPUI386 *cpu, struct tlb_entry *ent, uword lpgno)
+{
+	u8 *mem = (u8 *) cpu->phys_mem;
+	uword pdpt = cpu->cr3 & ~0xfff;
+	uword i = (lpgno >> 18) & 3;
+	uword addr = pdpt + i * 8;
+	uint64_t e = (uint64_t) pload32(cpu, addr) |
+		((uint64_t) pload32(cpu, addr + 4) << 32);
+	if (!(e & 1))
+		return false;
+	mem[addr] |= 1 << 5; // accessed
+	unsigned perm = (unsigned) ((e >> 1) & 3);
+
+	if (e & 0x80) {
+		// 1 GiB page
+		ent->lpgno = lpgno;
+		ent->xaddr = ((uword) (e & 0xC0000000ULL)) ^
+			((lpgno << 12) & 0xC0000000U);
+		ent->pte_lookup = pte_lookup[!!(cpu->cr0 & CR0_WP)][perm];
+		ent->ppte = &mem[addr];
+		return true;
+	}
+
+	uword pd = (uword) (e & 0xFFFFF000ULL);
+	i = (lpgno >> 9) & 0x1FF;
+	addr = pd + i * 8;
+	e = (uint64_t) pload32(cpu, addr) |
+		((uint64_t) pload32(cpu, addr + 4) << 32);
+	if (!(e & 1))
+		return false;
+	mem[addr] |= 1 << 5; // accessed
+	perm &= (unsigned) ((e >> 1) & 3);
+
+	if (e & 0x80) {
+		// 2 MiB page
+		ent->lpgno = lpgno;
+		ent->xaddr = ((uword) (e & 0xFFE00000ULL)) ^
+			((lpgno << 12) & 0xFFE00000U);
+		ent->pte_lookup = pte_lookup[!!(cpu->cr0 & CR0_WP)][perm];
+		ent->ppte = &mem[addr];
+		return true;
+	}
+
+	uword pt = (uword) (e & 0xFFFFF000ULL);
+	i = lpgno & 0x1FF;
+	addr = pt + i * 8;
+	e = (uint64_t) pload32(cpu, addr) |
+		((uint64_t) pload32(cpu, addr + 4) << 32);
+	if (!(e & 1))
+		return false;
+	mem[addr] |= 1 << 5; // accessed
+	perm &= (unsigned) ((e >> 1) & 3);
+
+	ent->lpgno = lpgno;
+	ent->xaddr = ((uword) (e & 0xFFFFF000ULL)) ^ (lpgno << 12);
+	ent->pte_lookup = pte_lookup[!!(cpu->cr0 & CR0_WP)][perm];
+	ent->ppte = &mem[addr];
+	return true;
+}
+
 static bool IRAM_ATTR tlb_refill(CPUI386 *cpu, struct tlb_entry *ent, uword lpgno)
 {
 	if (unlikely(GET_LM_EFER(cpu) & 0x100)) {
@@ -582,6 +646,9 @@ static bool IRAM_ATTR tlb_refill(CPUI386 *cpu, struct tlb_entry *ent, uword lpgn
 		ent->ppte = _;
 		return true;
 	}
+
+	if (cpu->cr4 & 0x20) /* CR4.PAE */
+		return tlb_refill_pae(cpu, ent, lpgno);
 
 	uword base_addr = cpu->cr3 & ~0xfff;
 	uword i = lpgno >> 10;
@@ -2270,7 +2337,7 @@ noinline void IRAM_ATTR try_jcc8(CPUI386 *cpu)
 	} else if (reg == 3) { \
 		sreg32(rm, cpu->cr3); \
 	} else if (reg == 4) { \
-		sreg32(rm, 0); \
+		sreg32(rm, cpu->cr4); \
 	} else THROW0(EX_UD);
 
 #define MOVTC() \
@@ -2290,6 +2357,8 @@ noinline void IRAM_ATTR try_jcc8(CPUI386 *cpu)
 		cpu->cr3 = lreg32(rm); \
 		tlb_clear(cpu); \
 	} else if (reg == 4) { \
+		cpu->cr4 = lreg32(rm); \
+		tlb_clear(cpu); \
 	} else THROW0(EX_UD);
 
 #define INT3() \
@@ -3805,7 +3874,7 @@ static bool verrw_helper(CPUI386 *cpu, int sel, int wr, int *zf)
 	case 1: \
 		REGi(0) = 0 | (0 << 4) | (cpu->gen << 8); \
 		REGi(3) = 0; \
-		REGi(2) = 0x110; \
+		REGi(2) = 0x110 | 0x40; \
 		REGi(1) = 0; \
 		if (cpu->fpu) REGi(2) |= 1; \
 		if (cpu->gen > 5) REGi(2) |= 0x8820; \
@@ -5155,9 +5224,15 @@ void cpui386_step(CPUI386 *cpu, int stepcount)
 	if ((cpu->flags & IF) && cpu->intr) {
 		cpu->intr = false;
 		cpu->halt = false;
-		int no = cpu->cb.pic_read_irq(cpu->cb.pic);
-		cpu->ip = cpu->next_ip;
-		TRY1(call_isr(cpu, no, false, 1));
+		/* cpu->intr is a latched level: a guest ICW/IMR write can clear
+		   the pending IRQ after it was raised. Delivering anyway makes
+		   i8259_read_irq report the spurious-IRQ7 fallback vector, which
+		   strict guests panic on. Re-check the PIC first. */
+		if (!cpu->cb.pic_has_irq || cpu->cb.pic_has_irq(cpu->cb.pic)) {
+			int no = cpu->cb.pic_read_irq(cpu->cb.pic);
+			cpu->ip = cpu->next_ip;
+			TRY1(call_isr(cpu, no, false, 1));
+		}
 	}
 
 	if (cpu->halt) {
@@ -5253,6 +5328,7 @@ void cpui386_reset(CPUI386 *cpu)
 	cpu->cr0 = cpu->fpu ? 0x10 : 0;
 	cpu->cr2 = 0;
 	cpu->cr3 = 0;
+	cpu->cr4 = 0;
 	for (int i = 0; i < 8; i++)
 		cpu->dr[i] = 0;
 
