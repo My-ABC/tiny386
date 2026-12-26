@@ -168,7 +168,9 @@ static u8 pc_io_read(void *o, int addr)
 	case 0x2ec: case 0x2ed: case 0x2ee: case 0x2ef:
 	case 0x3e8: case 0x3e9: case 0x3ea: case 0x3eb:
 	case 0x3ec: case 0x3ed: case 0x3ee: case 0x3ef:
-		return 0;
+		/* no UART: floating bus reads 0xff so LSR looks always-ready
+		   and TX-wait loops don't spin on a missing device */
+		return 0xff;
 	case 0x42:
 		/* read delay for PIT channel 2 */
 		/* certain guest code needs it to drive pc speaker properly */
